@@ -1,0 +1,163 @@
+name: Build thisismade CSS 2000 (Linux + macOS)
+
+# Jeder Push baut und prueft. Auf main wird zusaetzlich ein Release angelegt,
+# wenn es zur Version in CMakeLists.txt noch keines gibt.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NAME: thisismade CSS 2000
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04      # aelteres System, damit das Paket auch auf Debian 12 laeuft
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build dependencies
+        run: |
+          echo "VERSION=$(sed -nE 's/^project\(Css2000 VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev libx11-dev libxinerama-dev libxext-dev \
+            libxrandr-dev libxcursor-dev libxcomposite-dev libxrender-dev \
+            libfreetype6-dev libfontconfig1-dev libgl1-mesa-dev xvfb
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release --target Css2000_VST3 Css2000_CLAP dsp_test plugin_test --parallel 4
+      - name: DSP self-test
+        run: ./build/dsp_test
+      - name: Plugin self-test
+        run: xvfb-run -a "$(find build -name plugin_test -type f -perm -u+x | head -1)"
+      - name: Check the VST3 with pluginval
+        run: |
+          curl -fsSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Linux.zip
+          unzip -q pluginval.zip
+          xvfb-run -a ./pluginval --strictness-level 8 --validate-in-process \
+            --validate "$PWD/build/Css2000_artefacts/Release/VST3/$NAME.vst3"
+      - name: Check the CLAP with clap-validator
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # fertiges Programm aus dem Release; falls das nicht klappt, aus dem Quelltext bauen
+          mkdir -p "$RUNNER_TEMP/cv" && cd "$RUNNER_TEMP/cv"
+          if gh release download 0.3.2 --repo free-audio/clap-validator --pattern '*ubuntu*' && tar -xf *ubuntu*; then
+            CV="$(find "$PWD" -type f -name clap-validator | head -1)"
+          else
+            git clone -q --depth 1 --branch 0.3.2 https://github.com/free-audio/clap-validator src
+            (cd src && cargo update -q -p time && cargo build -q --release)
+            CV="$PWD/src/target/release/clap-validator"
+          fi
+          chmod +x "$CV" && cd "$GITHUB_WORKSPACE"
+          xvfb-run -a "$CV" validate --only-failed "build/Css2000_artefacts/Release/CLAP/$NAME.clap"
+      - name: Build .deb and zips
+        run: |
+          ART="$PWD/build/Css2000_artefacts/Release"
+          packaging/build-deb.sh "$ART/VST3/$NAME.vst3" "$VERSION"
+          dpkg-deb --info thisismade-css-2000_*_amd64.deb
+          for f in vst3:VST3 clap:CLAP; do
+            low="${f%%:*}"; dir="$ART/${f##*:}"
+            cp "packaging/INSTALL-$low.txt" "$dir/INSTALL.txt"
+            cp Resources/fonts/Inter-LICENSE.txt "$dir/"
+            (cd "$dir" && zip -r -q "$GITHUB_WORKSPACE/thisismade-CSS-2000-linux-x86_64-$low.zip" "$NAME.$low" INSTALL.txt Inter-LICENSE.txt)
+          done
+      - name: Test install (Ubuntu and Debian 12)
+        run: |
+          cat > "$RUNNER_TEMP/check.sh" <<'SH'
+          set -e
+          apt-get update -q >/dev/null
+          apt-get install -y -q /w/thisismade-css-2000_*_amd64.deb >/dev/null
+          for so in "/usr/lib/vst3/thisismade CSS 2000.vst3/Contents/x86_64-linux/thisismade CSS 2000.so" "/usr/lib/clap/thisismade CSS 2000.clap"; do
+            test -f "$so"
+            LC_ALL=C ldd "$so" > /tmp/ldd.txt 2>&1
+            if grep "not found" /tmp/ldd.txt; then exit 1; fi
+          done
+          apt-get remove -y -q thisismade-css-2000 >/dev/null
+          test ! -e "/usr/lib/clap/thisismade CSS 2000.clap"
+          echo "installiert, alle Bibliotheken gefunden, entfernt"
+          SH
+          for img in debian:12 debian:13 ubuntu:24.04; do
+            echo "== $img"; docker run --rm -v "$PWD:/w:ro" -v "$RUNNER_TEMP/check.sh:/check.sh:ro" "$img" bash /check.sh
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thisismade-css-2000-linux
+          path: |
+            thisismade-css-2000_*_amd64.deb
+            thisismade-CSS-2000-linux-x86_64-*.zip
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure (universal)
+        run: |
+          echo "VERSION=$(sed -nE 's/^project\(Css2000 VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)" >> "$GITHUB_ENV"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+      - name: Build
+        run: cmake --build build --config Release --target Css2000_VST3 Css2000_AU Css2000_CLAP dsp_test plugin_test --parallel 4
+      - name: Self-tests
+        run: |
+          ./build/dsp_test
+          "$(find build -name plugin_test -type f -perm -u+x | head -1)"
+      - name: Build .pkg and .dmg
+        run: packaging/build-macos.sh "$VERSION"
+      - name: Test the .dmg and install the .pkg from it
+        run: |
+          hdiutil attach dist/*.dmg -nobrowse -mountpoint "$RUNNER_TEMP/dmg"
+          ls -la "$RUNNER_TEMP/dmg"
+          sudo installer -pkg "$RUNNER_TEMP/dmg/$NAME installieren.pkg" -target /
+          hdiutil detach "$RUNNER_TEMP/dmg"
+          P=/Library/Audio/Plug-Ins
+          for b in "$P/VST3/$NAME.vst3" "$P/Components/$NAME.component" "$P/CLAP/$NAME.clap"; do
+            codesign --verify --deep --strict "$b"
+            A="$(lipo -archs "$b/Contents/MacOS/$NAME")"; echo "$b: $A"
+            [[ "$A" == *arm64* && "$A" == *x86_64* ]]
+          done
+      - name: Check the installed Audio Unit with auval
+        run: |
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          auval -v aufx Cs20 Tism
+      - name: Check the installed VST3 with pluginval
+        run: |
+          curl -fsSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q pluginval.zip
+          pluginval.app/Contents/MacOS/pluginval --strictness-level 8 --validate-in-process \
+            --validate "/Library/Audio/Plug-Ins/VST3/$NAME.vst3"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thisismade-css-2000-macos
+          path: |
+            dist/*.pkg
+            dist/*.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [linux, macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: thisismade-css-2000-*
+          path: files
+          merge-multiple: true
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION="$(sed -nE 's/^project\(Css2000 VERSION ([0-9.]+).*/\1/p' CMakeLists.txt)"
+          TAG="v$VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then echo "$TAG gibt es schon"; exit 0; fi
+          cp data/thisismade-CSS-2000.png files/
+          (cd files && sha256sum -- * > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          gh release create "$TAG" files/* --target "$GITHUB_SHA" \
+            --title "$NAME $VERSION" --notes-file packaging/release-notes.md
