@@ -1,0 +1,12 @@
+thisismade CSS 2000 - VST3 fuer Linux (x86_64, Debian 12, Ubuntu 22.04 oder neuer)
+
+Installation (Terminal, in diesem Ordner):
+
+    mkdir -p ~/.vst3
+    cp -r "thisismade CSS 2000.vst3" ~/.vst3/
+
+Dann in REAPER: Options > Preferences > Plug-ins > VST > "Re-scan".
+Das Plugin heisst "thisismade CSS 2000".
+
+Die ".vst3" ist ein Ordner - bitte den ganzen Ordner kopieren.
+Schrift: Inter (SIL Open Font License), siehe Inter-LICENSE.txt.
